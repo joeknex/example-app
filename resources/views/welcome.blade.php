@@ -4,7 +4,7 @@
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
 
-        <title>Laravel</title>
+        <title>Example App</title>
 
         <!-- Fonts -->
         <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;600;700&display=swap" rel="stylesheet">
@@ -45,6 +45,8 @@
                         </g>
                     </svg>
                 </div>
+
+                <p style="margin-top: 1rem; color: #147463; font-weight: 600">Example App &middot; Release 1 &middot; @if(is_readable(base_path('revision'))){{ substr(trim(file_get_contents(base_path('revision'))), 0, 12) }}@else local @endif</p>
 
                 <div class="mt-8 bg-white dark:bg-gray-800 overflow-hidden shadow sm:rounded-lg">
                     <div class="grid grid-cols-1 md:grid-cols-2">

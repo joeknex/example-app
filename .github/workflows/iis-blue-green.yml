@@ -1,0 +1,107 @@
+name: Example App IIS test
+
+on:
+  push:
+    branches: [iis-blue-green-test]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      APP_ENV: testing
+      DB_CONNECTION: sqlite
+      DB_DATABASE: ':memory:'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.5'
+          tools: composer:v2
+          extensions: mbstring, pdo_sqlite, dom, zip
+          coverage: none
+      - name: Verify the locked application on temporary SQLite
+        env:
+          DB_DATABASE: ${{ runner.temp }}/example.sqlite
+          SESSION_DRIVER: array
+          CACHE_STORE: array
+        run: |
+          mkdir -p bootstrap/cache storage/{logs,framework/{views,sessions,cache/data}}
+          echo "$GITHUB_SHA" > revision
+          touch "$DB_DATABASE"
+          export APP_KEY="base64:$(openssl rand -base64 32)"
+          composer install --prefer-dist --no-interaction --no-progress
+          vendor/bin/phpunit
+          composer install --no-dev --prefer-dist --no-interaction --optimize-autoloader
+          composer check-platform-reqs --no-dev
+          php artisan migrate --force
+          php artisan optimize
+          php -S 127.0.0.1:8123 -t public public/index.php > "$RUNNER_TEMP/server.log" 2>&1 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          curl --retry 5 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:8123/internal/release-health | jq -e --arg sha "$GITHUB_SHA" '.ready == true and .sha == $sha'
+          curl -fsS http://127.0.0.1:8123/ > "$RUNNER_TEMP/home"
+          grep -q 'Example App &middot; Release ' "$RUNNER_TEMP/home"
+          grep -q "${GITHUB_SHA:0:12}" "$RUNNER_TEMP/home"
+      - name: Package production files
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+          from pathlib import Path
+          from zipfile import ZipFile, ZIP_DEFLATED
+
+          roots = {"app", "bootstrap", "config", "database", "lang", "public", "resources", "routes"}
+          root_files = {"artisan", "composer.json", "composer.lock"}
+          tracked = subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
+          candidates = {Path(name) for name in tracked if name and (
+              name.split("/", 1)[0] in roots or name in root_files
+          )}
+          for tree in ("vendor", "public/build"):
+              for folder, dirs, files in os.walk(tree):
+                  if any((Path(folder) / name).is_symlink() for name in dirs):
+                      raise SystemExit("Symlink directory in generated application tree.")
+                  candidates.update(Path(folder) / name for name in files)
+
+          def allowed(path):
+              parts = tuple(part.lower() for part in path.parts)
+              return (
+                  parts[:2] not in {("bootstrap", "cache"), ("public", "storage")}
+                  and not any(
+                      part.startswith(".env") or part in {".git", ".github", "auth.json", ".npmrc", ".user.ini", "node_modules"}
+                      or part.endswith((".pem", ".pfx", ".p12", ".key", ".sqlite", ".sqlite3"))
+                      for part in parts
+                  )
+              )
+
+          required = {"artisan", "composer.json", "composer.lock", "vendor/autoload.php", "public/index.php"}
+          included = set()
+          with ZipFile(Path(os.environ["RUNNER_TEMP"]) / "release.zip", "w", ZIP_DEFLATED) as archive:
+              # Bind the build to its source commit.
+              revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+              if revision != os.environ["GITHUB_SHA"] or len(revision) != 40:
+                  raise SystemExit("The checked-out source differs from the workflow revision.")
+              archive.writestr("revision", revision)
+              for path in sorted(candidates):
+                  if not allowed(path):
+                      continue
+                  if path.is_symlink() or any(parent.is_symlink() for parent in path.parents):
+                      raise SystemExit("Symlink in application tree.")
+                  if path.is_file():
+                      archive.write(path, path.as_posix())
+                      included.add(path.as_posix())
+          if not required <= included:
+              raise SystemExit("Missing production files: " + ", ".join(sorted(required - included)))
+          PY
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: laravel-release
+          path: ${{ runner.temp }}/release.zip
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
